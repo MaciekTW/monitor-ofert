@@ -132,7 +132,8 @@ def test_server_answers_not_modified(archive):
 
 def test_platforms_belong_to_stations(archive):
     """read_rail zlewa perony w stację po parent_station: każdy peron wskazuje
-    istniejącą stację, stacja sama nie ma rodzica, a peron leży tam, gdzie ona."""
+    istniejącą stację, stacja sama nie ma rodzica, a peron, na którym staje
+    pociąg, leży tam, gdzie ona."""
     stops = {row["stop_id"]: row for row in members(archive, "stops.txt")}
     children = [row for row in stops.values() if row["parent_station"]]
     assert len(children) >= 3000, f"tylko {len(children)} peronów z parent_station"
@@ -150,10 +151,25 @@ def test_platforms_belong_to_stations(archive):
         )
         return math.hypot(dx, dy)
 
+    # odległość liczy się tylko dla postojów pociągów — przystanki autobusów
+    # zastępczych (np. 17764_BUS_17509) bywają kilka km od stacji, ale read_rail
+    # pomija kursy ZKA po route_type, więc nie wpływają na mapę
+    rail_routes = {
+        r["route_id"] for r in members(archive, "routes.txt") if r["route_type"] == gtfs.RAIL_ROUTE_TYPE
+    }
+    rail_trips = {r["trip_id"] for r in members(archive, "trips.txt") if r["route_id"] in rail_routes}
+    served = set()
+    with zipfile.ZipFile(archive) as z:
+        reader = csv.reader(io.TextIOWrapper(z.open("stop_times.txt"), encoding="utf-8-sig"))
+        header = next(reader)
+        trip_i, stop_i = header.index("trip_id"), header.index("stop_id")
+        for row in reader:
+            if row[trip_i] in rail_trips:
+                served.add(row[stop_i])
     far = [
         row["stop_id"]
         for row in children
-        if distance(row, stops[row["parent_station"]]) > MAX_PLATFORM_DISTANCE_M
+        if row["stop_id"] in served and distance(row, stops[row["parent_station"]]) > MAX_PLATFORM_DISTANCE_M
     ]
     assert not far, f"perony dalej niż {MAX_PLATFORM_DISTANCE_M} m od swojej stacji: {far[:10]}"
 
