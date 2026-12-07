@@ -4,13 +4,16 @@ z którego src/osm.py bierze sklepy, placówki i tereny zielone, oraz miejska ma
 hałasu (MSIP Kraków, ArcGIS), o którą raport pyta z przeglądarki dla jednego punktu.
 
 Zapytania są te same co w skrypcie, tylko dla wycinka miasta. Przeciążony serwer
-Overpass (zdarza się często) to pominięcie testu, a nie błąd — nic nie mówi o kontrakcie."""
+Overpass (zdarza się często) to pominięcie testu, a nie błąd — nic nie mówi o kontrakcie.
+Tak samo brak połączenia z serwerem mapy hałasu: MSIP nie odpowiada na połączenia spoza
+Polski (m.in. z maszyn GitHub Actions), więc te testy sprawdzają kontrakt tylko lokalnie."""
 
 from __future__ import annotations
 
 import json
 
 import pytest
+from curl_cffi.requests import exceptions as curl_exceptions
 
 import osm
 from map import html_map
@@ -190,8 +193,19 @@ def noise_query(layer: int, **extra) -> str:
     return f"{html_map.NOISE_SERVICE}/{layer}/query?" + "&".join(f"{k}={v}" for k, v in params.items())
 
 
+def fetch_noise(url: str, as_json: bool = True):
+    """fetch() dla serwera mapy hałasu; brak połączenia to pominięcie testu, nie błąd."""
+    try:
+        return fetch(url, as_json=as_json)
+    except (curl_exceptions.Timeout, curl_exceptions.ConnectionError) as exc:
+        pytest.skip(
+            f"Serwer mapy hałasu nie odpowiada ({exc}) — odrzuca m.in. połączenia spoza Polski, "
+            "kontraktu nie da się sprawdzić"
+        )
+
+
 def test_noise_service_lists_expected_layers():
-    resp = fetch(html_map.NOISE_SERVICE + "?f=json")
+    resp = fetch_noise(html_map.NOISE_SERVICE + "?f=json")
     assert resp.status_code == 200, f"HTTP {resp.status_code}"
     layers = {layer["id"]: layer["name"] for layer in resp.json()["layers"]}
     for _, day, night in html_map.NOISE_LAYERS:
@@ -206,7 +220,7 @@ def test_noise_service_lists_expected_layers():
 def test_noise_point_query_returns_decibel_band():
     """Przy dworcu głównym jest głośno: zapytanie o punkt zwraca strefę z przedziałem dB."""
     road_day = html_map.NOISE_LAYERS[0][1]
-    resp = fetch(noise_query(road_day))
+    resp = fetch_noise(noise_query(road_day))
     assert resp.status_code == 200, f"HTTP {resp.status_code}"
     data = resp.json()
     assert "error" not in data, data.get("error")
@@ -220,7 +234,7 @@ def test_noise_point_query_returns_decibel_band():
 
 def test_noise_query_supports_jsonp():
     """Raport otwarty z pliku (file://) czyta odpowiedź przez JSONP — parametr callback."""
-    resp = fetch(noise_query(html_map.NOISE_LAYERS[0][1], callback="reportCb0"), as_json=False)
+    resp = fetch_noise(noise_query(html_map.NOISE_LAYERS[0][1], callback="reportCb0"), as_json=False)
     assert resp.status_code == 200, f"HTTP {resp.status_code}"
     text = resp.text.strip()
     assert text.startswith("reportCb0(") and text.endswith((")", ");")), text[:80]
