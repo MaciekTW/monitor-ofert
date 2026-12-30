@@ -369,10 +369,14 @@ skipped is marked as failed, so a blocked runner never looks green.
   embedded in its result pages; **Gratka** through the GraphQL API
   (`gratka.pl/api-gratka`) its own pages query. All three are unofficial and
   can change without notice.
-- On OLX and Otodom a single query returns a limited number of results, so for
-  larger searches the script automatically splits the fetch into price ranges.
-  Gratka serves results down to the last page, so its listings are read page by
-  page instead.
+- On every portal a single query returns a limited number of results (on
+  Gratka about 10,000, i.e. 285 pages), so for larger searches the script
+  automatically splits the fetch into price ranges.
+- If a full scan brings fewer than 97% of the listings the portal announced,
+  or the fetch itself knows it skipped something (e.g. Gratka kept answering
+  with empty pages where listings should be, even after retries), it is
+  treated as incomplete: missing listings are **not** marked as removed, so a
+  failed or cut-short fetch cannot wipe out offers.
 - **Gratka** keeps the market type (primary/secondary), the build year, the
   description and the photos on the offer page only, so the script fetches those
   once per listing and reuses them on later scans.

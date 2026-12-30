@@ -83,20 +83,19 @@ def test_decode_reports_total_count():
     assert isinstance(total, int) and total > 0, f"totalCount = {total!r}"
 
 
-def test_decode_rejects_nonsense_url():
-    """Zły adres ma skończyć się błędem, a nie pustą listą ofert."""
-    resp = post_json(
-        m.API_GRATKA,
-        {
-            "query": m.GRA_DECODE_QUERY,
-            "variables": {"url": "/nieruchomosci/mieszkania/miasto-ktorego-nie-ma"},
-        },
-        headers=m.GRA_HEADERS,
-    )
-    body = resp.json()
-    assert body.get("errors") or not (body.get("data") or {}).get("decodeListingUrl"), (
-        "API przyjęło nieistniejące wyszukiwanie bez błędu"
-    )
+@pytest.mark.parametrize("place", ["miasto-ktorego-nie-ma", "krakow/nie-ma-takiej-dzielnicy"])
+def test_decode_rejects_nonsense_url(place):
+    """Zły adres ma skończyć się błędem, a nie pobieraniem ofert z całej Polski.
+    API nie zgłasza nieznanej miejscowości — pomija ją w zwróconym adresie
+    i po tym decode_gratka ją wykrywa."""
+    with pytest.raises(RuntimeError, match="nie rozpoznaje|nie zwróciła parametrów"):
+        m.decode_gratka(f"https://gratka.pl/nieruchomosci/mieszkania/{place}", 0)
+
+
+@pytest.mark.parametrize("path", ["krakow/", "krakow/sprzedaz", "krakow/wynajem", "krakow/podgorze"])
+def test_decode_accepts_valid_url(path):
+    """Kontrola pominiętych członów adresu nie może odrzucać poprawnych wyszukiwań."""
+    assert m.decode_gratka(f"https://gratka.pl/nieruchomosci/mieszkania/{path}", 0)
 
 
 # ---------------------------------------------------------- strona wyników
@@ -122,29 +121,33 @@ def test_search_page_parameter_returns_next_page(nodes):
     )
 
 
-# totalCount bywa nieznacznie zawyżony wobec tego, co API realnie stronicuje
-# (widziane: 14 250 zapowiedziane, 14 218 wydane), więc ceil(total / GRA_PAGE)
-# potrafi wskazać stronę już za końcem wyników. Trafiamy w głąb z zapasem —
-# fetch_all_gratka i tak kończy się na pierwszej pustej stronie (while nodes),
-# a nie na wyliczonym numerze.
-DEEP_PAGE_MARGIN = 0.95
-
-
-def test_search_reaches_last_page(properties):
-    """fetch_all_gratka idzie stronami do końca — serwis nie ucina głębokości
-    (OLX dla odmiany ucina na SEGMENT_MAX i dlatego wymaga dzielenia na
-    przedziały cen). Sprawdzamy stronę leżącą głęboko w wynikach oraz to,
-    że wyniki faktycznie się kończą, a nie zawijają w nieskończoność."""
+def test_search_serves_pages_up_to_max(properties):
+    """fetch_all_gratka zakłada, że API wydaje GRA_MAX_PAGES stron jednego
+    zapytania — i ani jednej więcej. Gdyby limit spadł, fetch_all_gratka
+    i tak to wykryje (niepełny przedział → dzielenie), ale będzie marnować
+    zapytania; gdyby wzrósł, warto podnieść stałą."""
     total = dig(properties, "totalCount")
-    deep = int(total * DEEP_PAGE_MARGIN) // m.GRA_PAGE
-    assert deep > 1, f"za mało wyników, żeby sprawdzić głębokość stronicowania: totalCount={total}"
-    assert nodes_of(search(page=deep)), (
-        f"strona {deep} jest pusta, a powinna leżeć wewnątrz {total} wyników — "
-        "serwis ucina głębokość stronicowania"
+    if total <= m.GRA_MAX_PAGES * m.GRA_PAGE:
+        pytest.skip(f"za mało wyników ({total}), żeby sięgnąć limitu stron")
+    assert nodes_of(search(page=m.GRA_MAX_PAGES)), (
+        f"strona {m.GRA_MAX_PAGES} jest pusta — API ucina głębiej niż GRA_MAX_PAGES"
     )
-    beyond = -(-total // m.GRA_PAGE) + 5
-    assert not (search(page=beyond).get("nodes") or []), (
-        f"strona {beyond} leży za końcem {total} wyników, a nadal coś zwraca"
+    assert not (search(page=m.GRA_MAX_PAGES + 1).get("nodes") or []), (
+        f"strona {m.GRA_MAX_PAGES + 1} nie jest pusta — limit stron wzrósł, podnieś GRA_MAX_PAGES"
+    )
+
+
+def test_search_price_ranges_cover_total(properties):
+    """Dzielenie na przedziały cen ma sens tylko, jeśli przedziały razem
+    obejmują całe wyszukiwanie — także oferty bez ceny na liście
+    („zapytaj o cenę”), które Gratka filtruje po cenie ukrytej."""
+    total = dig(properties, "totalCount")
+    pivot = 800_000
+    below = dig(search(**{m.GRA_PRICE_MAX: pivot}), "totalCount")
+    above = dig(search(**{m.GRA_PRICE_MIN: pivot}), "totalCount")
+    assert below < total and above < total, "filtr ceny nie zawęża wyników"
+    assert below + above >= total * 0.98, (
+        f"przedziały do i od {pivot} zł obejmują {below} + {above} ofert z {total}"
     )
 
 

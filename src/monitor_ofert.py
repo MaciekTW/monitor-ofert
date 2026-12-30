@@ -110,6 +110,11 @@ API_OFFERS = "https://www.olx.pl/api/v1/offers/"
 PAGE_LIMIT = 50  # maks. liczba ofert na jedno zapytanie API
 SEGMENT_MAX = 1000  # głębiej niż ~1000 wyników jedno zapytanie nie sięga
 MIN_PRICE_STEP = 1000  # nie dziel przedziałów cen drobniej niż co 1000 zł
+# pełny skan, który przyniósł mniej niż tyle zapowiadanych ofert, nie wolno
+# traktować jako pełnego — brakujące oferty zostałyby uznane za wycofane.
+# Udany skan przynosi ~100% zapowiedzi na każdym portalu (2026-12-10: Gratka
+# 14068/14070, Otodom 14207/14153, OLX 2359/2351), a niepełny z 2026-12-10 — 92%.
+FULL_SCAN_MIN_RATIO = 0.97
 
 # Używane tylko, gdy brak curl_cffi. Aktualizuj co kilka miesięcy — mocno
 # przestarzała wersja Chrome w User-Agencie sama w sobie wygląda podejrzanie.
@@ -428,8 +433,9 @@ def check_city(offers: list, city_slug: str | None) -> None:
         )
 
 
-def fetch_all_olx(params: dict, city_slug: str | None, delay: float) -> list[dict]:
+def fetch_all_olx(params: dict, city_slug: str | None, delay: float) -> tuple[list[dict], int, bool]:
     """Pobiera wszystkie oferty.
+    Zwraca (oferty, liczba_zapowiadana_przez_OLX, czy_pobrano_komplet).
 
     OLX nie pozwala sięgnąć głębiej niż ~SEGMENT_MAX wyników na jedno zapytanie
     i DO TEJ SAMEJ wartości ucina deklarowaną liczbę ogłoszeń. Deklaracji więc
@@ -444,7 +450,7 @@ def fetch_all_olx(params: dict, city_slug: str | None, delay: float) -> list[dic
     hi = int(hi_raw) if hi_raw else None  # None = bez górnej granicy cen
 
     collected: dict[int, dict] = {}
-    state = {"city_checked": False}
+    state = {"city_checked": False, "complete": True}
 
     def crawl(query: dict) -> bool:
         """Pobiera kolejne strony jednego zapytania.
@@ -489,6 +495,7 @@ def fetch_all_olx(params: dict, city_slug: str | None, delay: float) -> list[dic
                     f"\n  ! Przedział {rng} ma więcej ofert, niż OLX pozwala "
                     f"pobrać (~{SEGMENT_MAX}) — część z niego pominięto."
                 )
+                state["complete"] = False
                 return
             # deklaracja była zaniżona, a crawl uciął → mimo wszystko dzielimy
         # Za dużo wyników → tniemy przedział cen na pół. Granice celowo
@@ -516,7 +523,7 @@ def fetch_all_olx(params: dict, city_slug: str | None, delay: float) -> list[dic
             segment(lo, hi)  # deklaracja okazała się zaniżona
     print()
     log(f"Pobrano łącznie {len(collected)} unikalnych ofert.")
-    return list(collected.values())
+    return list(collected.values()), count, state["complete"]
 
 
 def fetch_new_quick_olx(params: dict, known_ids: set, city_slug: str | None, delay: float) -> list[dict]:
@@ -612,8 +619,9 @@ def otodom_page(base_url: str, extra: dict, delay: float) -> tuple[list, int, in
     return items, int(pages or 0), int(total or 0)
 
 
-def fetch_all_otodom(url: str, delay: float) -> list[dict]:
+def fetch_all_otodom(url: str, delay: float) -> tuple[list[dict], int, bool]:
     """Pobiera wszystkie oferty z wyszukiwania Otodom.
+    Zwraca (oferty, liczba_ofert_zapowiadana_przez_serwis, czy_pobrano_komplet).
     Gdyby wyników było więcej, niż serwis wydaje w jednym przebiegu stron,
     dzieli wyszukiwanie po cenach (priceMin/priceMax) — tak samo jak dla OLX."""
     user_q = dict(parse_qsl(urlparse(url).query))
@@ -622,10 +630,13 @@ def fetch_all_otodom(url: str, delay: float) -> list[dict]:
     hi = int(hi_raw) if hi_raw else None
 
     collected: dict[int, dict] = {}
+    state = {"declared": None, "complete": True}
 
     def crawl(extra: dict) -> tuple[int, bool]:
         """Zwraca (deklarowana_liczba, czy_pobrano_komplet_segmentu)."""
         items, pages, total = otodom_page(url, dict(extra, page=1), delay)
+        if state["declared"] is None:
+            state["declared"] = total
         for it in items:
             collected[it["id"]] = it
         print(f"\r  [Otodom] pobrano {len(collected)} ofert...", end="", flush=True)
@@ -663,11 +674,12 @@ def fetch_all_otodom(url: str, delay: float) -> list[dict]:
                 f"\n  ! [Otodom] przedział {fmt_price(a)}–{fmt_price(b)} ma "
                 f"{total} ofert — nie wszystkie dało się pobrać."
             )
+            state["complete"] = False
 
     segment(lo, hi)
     print()
     log(f"[Otodom] pobrano łącznie {len(collected)} unikalnych ofert.")
-    return list(collected.values())
+    return list(collected.values()), state["declared"] or 0, state["complete"]
 
 
 def fetch_new_quick_otodom(url: str, known_ids: set, delay: float) -> list[dict]:
@@ -925,6 +937,16 @@ def parse_offer_otodom(item: dict) -> dict:
 API_GRATKA = "https://gratka.pl/api-gratka"
 
 GRA_PAGE = 35  # tyle ofert na stronę wydaje API (liczby nie da się zmienić)
+# głębiej API nie sięga: strona 286 jest pusta, choć totalCount mówi o więcej
+# (≈10 000 wyników na zapytanie, jak domyślny limit Elasticsearcha)
+GRA_MAX_PAGES = 285
+# filtry ceny w adresach Gratki — po nich dzielimy zbyt duże wyszukiwania
+GRA_PRICE_MIN = "cena-calkowita:min"
+GRA_PRICE_MAX = "cena-calkowita:max"
+# ile razy ponawiamy pustą stronę tam, gdzie powinny być oferty (pauzy 5, 10, 15 s)
+GRA_EMPTY_RETRIES = 3
+# człony adresu, które Gratka pomija jako domyślne (sprzedaż to domyślna transakcja)
+GRA_DEFAULT_SEGMENTS = {"sprzedaz"}
 # zdjęcia serwuje osobny CDN; w API jest sam identyfikator kadru i nazwa pliku
 GRA_THUMB = "https://thumbs.cdngr.pl/thumb/{id}/3x2_m:fill_and_crop/{name}.jpg"
 
@@ -1057,6 +1079,10 @@ def gratka_path(url: str, **extra) -> str:
     return (parsed.path or "/") + (f"?{query}" if query else "")
 
 
+def _path_segments(url: str) -> list[str]:
+    return [s for s in urlparse(url).path.split("/") if s]
+
+
 def decode_gratka(url: str, delay: float) -> dict:
     """Parametry, które Gratka odczytała z adresu wyszukiwania.
 
@@ -1073,6 +1099,16 @@ def decode_gratka(url: str, delay: float) -> dict:
     info = data.get("decodeListingUrl")
     if not info:
         raise RuntimeError(f"Gratka nie zwróciła parametrów wyszukiwania dla adresu {url}.")
+    # nieznaną miejscowość serwis po cichu wyrzuca z adresu i szuka w całej
+    # Polsce — bez tego literówka skończyłaby się pobraniem ~100 tys. ofert
+    understood = _path_segments(info.get("url") or "")
+    ignored = [s for s in _path_segments(url) if s not in understood and s not in GRA_DEFAULT_SEGMENTS]
+    if ignored:
+        raise RuntimeError(
+            f"Gratka nie rozpoznaje tego wyszukiwania:\n  {url}\n"
+            f"Serwis pominął w adresie: {', '.join(ignored)}.\n"
+            "Otwórz listę ofert na gratka.pl i skopiuj adres z paska przeglądarki."
+        )
     return info
 
 
@@ -1084,29 +1120,106 @@ def gratka_page(url: str, extra: dict, delay: float) -> tuple[list, int]:
     return nodes, int(props.get("totalCount") or 0)
 
 
-def fetch_all_gratka(url: str, delay: float) -> list[dict]:
+def fetch_all_gratka(url: str, delay: float) -> tuple[list[dict], int, bool]:
     """Pobiera wszystkie oferty z wyszukiwania Gratki.
+    Zwraca (oferty, liczba_ofert_zapowiadana_przez_serwis, czy_pobrano_komplet).
 
-    W odróżnieniu od OLX-a i Otodomu serwis wydaje wyniki do ostatniej strony,
-    więc nie trzeba dzielić wyszukiwania na przedziały cenowe — wystarczy
-    przejść kolejne strony."""
+    API wydaje najwyżej GRA_MAX_PAGES stron na jedno wyszukiwanie — dalsze
+    strony są puste, choć totalCount mówi o większej liczbie (od 2026-12-09;
+    wcześniej limitu nie było). Większe wyszukiwania dzielimy więc na
+    przedziały cen, tak jak dla OLX-a i Otodomu.
+
+    Serwis potrafi też odpowiedzieć HTTP 200 z pustą listą i totalCount 0 tam,
+    gdzie oferty są (2026-12-10 zgubiło tak ~1150 ofert od 1 mln zł w górę).
+    Takie odpowiedzi ponawiamy, a czego nie da się odzyskać — zgłaszamy jako
+    niepełny skan, zamiast udawać, że wyniki się skończyły."""
+    user_q = dict(parse_qsl(urlparse(url).query))
+    lo = int(to_float(user_q.get(GRA_PRICE_MIN)) or 0)
+    hi_raw = to_float(user_q.get(GRA_PRICE_MAX))
+    hi = int(hi_raw) if hi_raw else None
+    cap = GRA_MAX_PAGES * GRA_PAGE
+
     collected: dict[int, dict] = {}
-    nodes, total = gratka_page(url, {}, delay)
-    pages = -(-total // GRA_PAGE) if total else 1
-    page = 1
-    while nodes:
+    state = {"declared": None, "complete": True}
+
+    def add(nodes: list) -> None:
         for node in nodes:
             collected[_gra_id(node)] = node
-        print(f"\r  [Gratka] pobrano {len(collected)} z {total} ofert...", end="", flush=True)
-        page += 1
-        if page > pages:
-            break
-        nodes, _ = gratka_page(url, {"page": page}, delay)
+        print(f"\r  [Gratka] pobrano {len(collected)} ofert...", end="", flush=True)
+
+    def fetch(extra: dict) -> tuple[list, int]:
+        """gratka_page, ale pustą odpowiedź ponawiamy — wołamy ją tylko tam,
+        gdzie oferty powinny być (pierwsza strona przedziału, strony przed
+        zapowiadanym końcem). Naprawdę puste przedziały kosztują kilka sekund."""
+        nodes, total = gratka_page(url, extra, delay)
+        for attempt in range(1, GRA_EMPTY_RETRIES + 1):
+            if nodes:
+                break
+            wait = 5 * attempt
+            time.sleep(wait)
+            nodes, total = gratka_page(url, extra, delay)
+        return nodes, total
+
+    def crawl_rest(extra: dict, nodes: list, total: int) -> bool:
+        """Dociąga strony 2+ jednego zapytania (pierwszą już mamy).
+        True = pobrano komplet zapowiadanych wyników."""
+        got, page = len(nodes), 1
+        pages = -(-total // GRA_PAGE)
+        while nodes and page < pages:
+            page += 1
+            nodes = fetch(dict(extra, page=page))[0]
+            add(nodes)
+            got += len(nodes)
+        # totalCount bywa minimalnie zawyżony — stąd margines, a nie równość
+        return total == 0 or got >= total * FULL_SCAN_MIN_RATIO
+
+    def rng(a: int, b: int | None) -> str:
+        return f"{fmt_price(a)}–{fmt_price(b)}" if b is not None else f"od {fmt_price(a)}"
+
+    def segment(a: int, b: int | None) -> int:
+        """Pobiera przedział cen; zwraca zapowiadaną przez serwis liczbę ofert w nim."""
+        extra = {}
+        if a > 0:
+            extra[GRA_PRICE_MIN] = a
+        if b is not None:
+            extra[GRA_PRICE_MAX] = b
+        nodes, total = fetch(extra)
+        if state["declared"] is None:
+            state["declared"] = total
+        add(nodes)
+        splittable = b is None or (b - a) > MIN_PRICE_STEP
+        # ponad limit nie ma po co iść w głąb — od razu dzielimy
+        if total <= cap or not splittable:
+            if crawl_rest(extra, nodes, total):
+                return total
+            if not splittable:
+                log(f"\n  ! [Gratka] przedział {rng(a, b)} ma {total} ofert — nie wszystkie dało się pobrać.")
+                state["complete"] = False
+                return total
+            # serwis uciął wcześniej, niż zakłada GRA_MAX_PAGES → mimo wszystko dzielimy
+        # granice celowo zachodzą na siebie (a–mid i mid–b); duplikaty odpadają po id
+        if b is None:
+            pivot = max(a * 2, a + 500_000)
+            parts = segment(a, pivot) + segment(pivot, None)
+        else:
+            mid = (a + b) // 2
+            parts = segment(a, mid) + segment(mid, b)
+        # połówki muszą razem pokryć całość — inaczej któraś odpowiedź była
+        # fałszywie pusta (totalCount 0), a jej oferty uznalibyśmy za wycofane
+        if parts < total * FULL_SCAN_MIN_RATIO:
+            log(
+                f"\n  ! [Gratka] przedział {rng(a, b)} zapowiadał {total} ofert, "
+                f"a jego części razem tylko {parts} — serwis zwrócił niepełne wyniki."
+            )
+            state["complete"] = False
+        return total
+
+    segment(lo, hi)
     print()
-    if total and len(collected) < total * 0.9:
-        log(f"  ! [Gratka] serwis zapowiadał {total} ofert, a wydał {len(collected)}.")
-    log(f"[Gratka] pobrano łącznie {len(collected)} unikalnych ofert.")
-    return list(collected.values())
+    log(
+        f"[Gratka] pobrano łącznie {len(collected)} unikalnych ofert (serwis zapowiadał {state['declared']})."
+    )
+    return list(collected.values()), state["declared"] or 0, state["complete"]
 
 
 def fetch_new_quick_gratka(url: str, known_ids: set, delay: float) -> list[dict]:
@@ -1744,8 +1857,10 @@ class Source:
     def prepare(self, con: sqlite3.Connection, overrides: dict) -> None:
         """Jednorazowe przygotowania przed pobieraniem (np. parametry API)."""
 
-    def fetch_all(self) -> list[dict]:
-        """Pełny skan: wszystkie oferty z wyszukiwania."""
+    def fetch_all(self) -> tuple[list[dict], int, bool]:
+        """Pełny skan: (wszystkie oferty z wyszukiwania, liczba ofert
+        zapowiadana przez portal — 0, gdy nieznana, czy pobrano komplet —
+        False, gdy pobieranie samo wie, że coś pominęło)."""
         raise NotImplementedError
 
     def fetch_new(self, known_ids: set) -> list[dict]:
@@ -2094,7 +2209,22 @@ def collect(source, con, quick: bool) -> tuple[list, bool]:
     else:
         if quick and not known:
             log("Pierwszy skan tego źródła — muszę pobrać wszystko (--quick zadziała od następnego razu).")
-        items, full_scan = source.fetch_all(), True
+        items, declared, complete = source.fetch_all()
+        full_scan = True
+        # niepełny skan oznaczyłby brakujące oferty jako wycofane — tak 2026-12-09
+        # i 2026-12-10 „zniknęło” z Gratki 4350 i ~1150 ofert, które dalej wisiały
+        if not complete:
+            reason = "pobieranie pominęło część wyników"
+        elif declared and len(items) < declared * FULL_SCAN_MIN_RATIO:
+            reason = f"pobrano {len(items)} z zapowiadanych {declared} ofert"
+        else:
+            reason = None
+        if reason:
+            log(
+                f"  ! [{source.label}] {reason} — skan uznaję za niepełny i NIE oznaczam "
+                "brakujących ofert jako wycofanych. Spróbuj ponownie za jakiś czas."
+            )
+            full_scan = False
     source.enrich(items, con)
     return [(source.parse(it), it) for it in items], full_scan
 

@@ -27,6 +27,7 @@ import io
 import json
 import os
 import zipfile
+import zlib
 from collections import Counter
 from datetime import date, timedelta
 from email.utils import formatdate, parsedate_to_datetime
@@ -63,6 +64,19 @@ def log(msg: str = "") -> None:
     print(msg, flush=True)
 
 
+# błędy odczytu uszkodzonego archiwum ZIP (zły nagłówek, CRC, strumień deflate)
+ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError)
+
+
+def intact(data: bytes) -> bool:
+    """Czy archiwum da się w całości rozpakować (zgodne nagłówki i sumy CRC)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            return z.testzip() is None
+    except ZIP_ERRORS:
+        return False
+
+
 def download(name: str, offline: bool = False, base: str = GTFS_URL) -> Path | None:
     """Zwraca ścieżkę do aktualnej kopii archiwum; pobiera je (spod adresu base)
     tylko, gdy na serwerze jest nowsza wersja. Bez sieci używa starej kopii, jeśli jest."""
@@ -83,6 +97,14 @@ def download(name: str, offline: bool = False, base: str = GTFS_URL) -> Path | N
         return path if path.exists() else None
     except (URLError, OSError) as exc:
         log(f"⚠ {name}: {exc}" + (" — używam poprzedniej kopii" if path.exists() else ""))
+        return path if path.exists() else None
+    if not intact(data):
+        # zdarza się, że wydawca publikuje uszkodzone archiwum — wtedy nie
+        # nadpisujemy nim działającej kopii
+        log(
+            f"⚠ {name}: pobrane archiwum jest uszkodzone"
+            + (" — używam poprzedniej kopii" if path.exists() else "")
+        )
         return path if path.exists() else None
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".part")
@@ -477,29 +499,50 @@ def load(
     rail = download(RAIL_FEED, offline, RAIL_URL) if rail_bounds else None
     if rail_bounds and rail is None:
         log(f"⚠ Brak rozkładu kolejowego ({RAIL_FEED}) — mapa będzie bez stacji kolejowych.")
-    rail_calendar = read_calendar(rail) if rail else None
+    rail_calendar = None
+    if rail:
+        try:
+            rail_calendar = read_calendar(rail)
+        except ZIP_ERRORS as exc:
+            log(f"⚠ {RAIL_FEED}: uszkodzone archiwum ({exc}) — mapa będzie bez stacji kolejowych.")
+            rail = None
     archives = {}
+    calendars = {}
     for name in FEEDS:
         archive = download(name, offline)
-        if archive is not None:
-            archives[name] = archive
+        if archive is None:
+            continue
+        try:
+            calendars[name] = read_calendar(archive)
+        except ZIP_ERRORS as exc:
+            log(f"⚠ {name}: uszkodzone archiwum ({exc})")
+            continue
+        archives[name] = archive
     missing = [name for name in FEEDS if name not in archives]
     if missing:
         log(f"⚠ Brak rozkładów GTFS ({', '.join(missing)}) — mapa będzie bez części przystanków.")
     if not archives and not rail:
         return {}, None
 
-    calendars = {name: read_calendar(archive) for name, archive in archives.items()}
     # dzień odniesienia wyznaczają rozkłady miejskie; kolej (inny wydawca, inny rytm
     # aktualizacji) dostosowuje się do niego i decyduje tylko wtedy, gdy jest sama
     day = reference_day(list(calendars.values()) or [rail_calendar], today or date.today())
     result: dict[str, dict] = {}
     if rail:
-        network = read_rail(rail, rail_calendar, day, rail_bounds)
-        if network["posts"]:
-            result["rail"] = network
+        try:
+            network = read_rail(rail, rail_calendar, day, rail_bounds)
+        except ZIP_ERRORS as exc:
+            log(f"⚠ {RAIL_FEED}: uszkodzone archiwum ({exc}) — mapa będzie bez stacji kolejowych.")
+        else:
+            if network["posts"]:
+                result["rail"] = network
     for name, archive in archives.items():
-        posts, night, routes = read_feed(archive, calendars[name], day)
+        try:
+            posts, night, routes = read_feed(archive, calendars[name], day)
+        except ZIP_ERRORS as exc:
+            # uszkodzenie bywa dopiero w dalszych plikach (trips.txt, stop_times.txt)
+            log(f"⚠ {name}: uszkodzone archiwum ({exc}) — mapa będzie bez jego przystanków.")
+            continue
         network = result.setdefault(FEEDS[name], {"posts": {}, "night": set(), "routes": {}})
         network["night"] |= night
         network["routes"].update(routes)
